@@ -1,0 +1,539 @@
+import { chromium } from 'playwright';
+import fs from 'fs';
+import path from 'path';
+
+const T = { TAP: 180, SHORT: 450, MID: 750, LONG: 1300, PAUSE: 2600 };
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+async function spotlight(page, target) {
+  const locator = (typeof target === 'string' ? page.locator(target) : target).first();
+  try {
+    await locator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    const box = await locator.boundingBox({ timeout: 2000 });
+    if (!box) return;
+    await page.evaluate((b) => {
+      document.querySelectorAll('.__sp').forEach(e => e.remove());
+      if (!document.querySelector('#__ss')) {
+        const s = document.createElement('style'); s.id = '__ss';
+        s.textContent = `@keyframes __sf{0%{opacity:1}60%{opacity:1}100%{opacity:0}}`;
+        document.head.appendChild(s);
+      }
+      const o = document.createElement('div');
+      o.className = '__sp';
+      o.style.cssText = ['position:fixed','pointer-events:none','z-index:99999',
+        `top:${b.y-4}px`,`left:${b.x-4}px`,`width:${b.width+8}px`,`height:${b.height+8}px`,
+        'border:2px solid #22D3EE','border-radius:8px',
+        'box-shadow:0 0 0 3000px rgba(0,0,0,0.06),0 0 24px rgba(34,211,238,0.5)',
+        'animation:__sf 1.6s ease-out forwards'].join(';');
+      document.body.appendChild(o);
+      setTimeout(() => o.remove(), 1650);
+    }, box);
+    await sleep(1650);
+  } catch (e) { console.warn(`  ⚠ Spotlight skipped: ${e.message}`); }
+}
+
+async function nav(page, label) {
+  console.log(`  → ${label}`);
+  const btn = page.locator(`.nav-btn:has-text("${label}")`).first();
+  await btn.hover(); await sleep(T.TAP); await btn.click(); await sleep(T.MID);
+}
+
+async function scrollDown(page, px = 600) {
+  await page.evaluate(a => { const el = document.querySelector('.main'); (el||window).scrollBy({top:a,behavior:'smooth'}); }, px);
+  await sleep(T.SHORT);
+}
+async function scrollTop(page) {
+  await page.evaluate(() => { const el = document.querySelector('.main'); (el||window).scrollTo({top:0,behavior:'smooth'}); });
+  await sleep(T.SHORT);
+}
+
+async function fillByLabel(page, labelText, value) {
+  console.log(`  ⌨️  "${labelText}" → "${value}"`);
+  const field = page.locator('.form-field', { has: page.locator('.form-label', { hasText: new RegExp(labelText, 'i') }) });
+  const input = field.locator('input').first();
+  await input.scrollIntoViewIfNeeded();
+  await spotlight(page, input);
+  await input.click(); await input.fill('');
+  await input.pressSequentially(String(value), { delay: 50 });
+  await page.keyboard.press('Tab'); await sleep(T.SHORT);
+}
+
+async function verifyField(page, labelText, expected) {
+  const field = page.locator('.form-field', { has: page.locator('.form-label', { hasText: new RegExp(labelText, 'i') }) });
+  const actual = await field.locator('input').first().inputValue();
+  const ok = String(actual) === String(expected);
+  console.log(`  ${ok ? '✓' : '✗'} "${labelText}": ${ok ? actual : `expected ${expected}, got ${actual}`}`);
+  return ok;
+}
+
+async function selectByLabel(page, labelText, value, by = 'value') {
+  const field = page.locator('.form-field', { has: page.locator('.form-label', { hasText: new RegExp(labelText, 'i') }) });
+  const select = field.locator('select').first();
+  await select.scrollIntoViewIfNeeded(); await spotlight(page, select);
+  await select.click(); await sleep(T.SHORT);
+  await select.selectOption(by === 'label' ? { label: value } : { value: String(value) });
+  await sleep(T.SHORT);
+}
+
+async function checkNoValidationErrors(page, location) {
+  const banner = await page.locator('.validation-banner').count();
+  if (banner > 0) {
+    const msgs = await page.locator('.validation-banner li').allTextContents();
+    console.error(`  ❌  Validation errors at [${location}]:`);
+    msgs.forEach(m => console.error(`     • ${m}`));
+    return false;
+  }
+  console.log(`  ✓  No validation errors at [${location}]`); return true;
+}
+
+const BROKER_OVERLAY = {
+  project: {
+    name: 'Northstar Bay',
+    number: 'NSQ-SG-2026-01',
+    address: '8 Harbour Crest Bay, Singapore 018742',
+    developer: 'Northstar Capital Pte Ltd',
+    type: 'Mixed-Use',
+    status: 'Feasibility',
+    preparedBy: 'Strata AI Engine',
+    preparedFor: 'Investment Committee',
+  },
+  region: 'SG',
+  periods: 72,
+  land: {
+    price: 68000000,
+    start: 0,
+    span: 3,
+    stampDutyMode: 'flat',
+    stampDutyPct: 5.0,      // 5% non-remissible ABSD = S$3.4M
+    otherAcqCosts: 1700000
+  },
+  construction: [
+    {
+      id: 1,
+      desc: 'Residential Tower (GFA 6,500 sqm)',
+      units: 6500,
+      rate: 4400,           
+      lumpSum: 0,
+      start: 6,
+      span: 22,             
+      sCurve: true,
+      customSCurve: '',
+      escalationPct: 3.0,
+      escalationMode: 'E',
+    },
+    {
+      id: 2,
+      desc: 'Site Works, Piling & Podium',
+      units: 0,
+      rate: 0,
+      lumpSum: 14000000,
+      start: 0,
+      span: 6,              
+      sCurve: false,
+      customSCurve: '',
+      escalationPct: 0,
+      escalationMode: 'N',
+    },
+  ],
+  profFees: [
+    { id: 1, desc: 'Architecture & Design',   pctOfConst: 4.5, amount: 0,       start: 2,  span: 26, escalationPct: 0, escalationMode: 'N' },
+    { id: 2, desc: 'Project Management',       pctOfConst: 3.0, amount: 0,       start: 4,  span: 28, escalationPct: 0, escalationMode: 'N' },
+    { id: 3, desc: 'QS, Legal & Marketing',    pctOfConst: 0,   amount: 1600000, start: 6,  span: 12, escalationPct: 0, escalationMode: 'N' },
+  ],
+  statutory: [
+    { id: 1, desc: 'Development Charges & Infrastructure', units: 0, rate: 0, lumpSum: 2800000, start: 10, span: 2 },
+  ],
+  misc: [
+    { id: 1, desc: 'Marketing & Sales Launch', amount: 750000,  start: 18, span: 14 },
+    { id: 2, desc: 'Legal & Settlement Fees',  amount: 180000,  start: 0,  span: 2  },
+  ],
+  holding: [
+    { id: 1, desc: 'Land Taxes & Rates',        ratePerPeriod: 20000, start: 0, span: 36 },
+    { id: 2, desc: 'Site Insurance & Security', ratePerPeriod: 14000, start: 0, span: 36 },
+  ],
+  sales: [
+    {
+      id: 1,
+      desc: '1BR Apartments (20 units @ 55 sqm)',
+      units: 20,
+      price: 1450000,         
+      settlementStart: 30,
+      settlementSpan: 8,
+      escalationPct: 2.0,
+      depositPct: 20,
+      exchangeStart: 14,
+      exchangeSpan: 4,
+      collectionProfile: [],
+    },
+    {
+      id: 2,
+      desc: '2BR Apartments (40 units @ 85 sqm)',
+      units: 40,
+      price: 2100000,         
+      settlementStart: 30,
+      settlementSpan: 10,
+      escalationPct: 2.0,
+      depositPct: 20,
+      exchangeStart: 14,
+      exchangeSpan: 5,
+      collectionProfile: [],
+    },
+    {
+      id: 3,
+      desc: '3BR Penthouses (20 units @ 120 sqm)',
+      units: 20,
+      price: 3200000,         
+      settlementStart: 32,    
+      settlementSpan: 6,
+      escalationPct: 2.5,
+      depositPct: 20,
+      exchangeStart: 16,
+      exchangeSpan: 4,
+      collectionProfile: [],
+    },
+    {
+      id: 4,
+      desc: 'Retail Strata Units (10 lots @ ~30 sqm)',
+      units: 10,
+      price: 1600000,         
+      settlementStart: 34,    
+      settlementSpan: 4,
+      escalationPct: 1.5,
+      depositPct: 10,
+      exchangeStart: 20,      
+      exchangeSpan: 3,
+      collectionProfile: [],
+    },
+  ],
+  rental: [],   
+  financing: {
+    discountRate: 12,
+    targetMargin: 18,
+    seniorLoanRate: 5.6,
+    equityAmount: 40000000,   
+    gstRate: 9,
+    corporateTaxRate: 17,
+    maxLVR: 75,
+    minDSCR: 0,
+    minPreSales: 0,
+    reserveMonths: 4,
+    minCashReserve: 2000000,
+    debtTranches: [
+      { id: 'equity', type: 'equity',    amount: 40000000, rate: 0,    drawPriority: 0, repayPriority: 2 },
+      { id: 'senior', type: 'debt',      amount: 65000000, rate: 5.6,  drawPriority: 1, repayPriority: 0, lineFee: 1.0 },
+      { id: 'mezz',   type: 'mezzanine', amount: 12000000, rate: 10.5, drawPriority: 2, repayPriority: 1, profitShare: 12, hurdleIRR: 14 },
+    ],
+  },
+  sellingCostPct: 2.5,
+  projContingencyPct: 4.5,
+  constContingencyPct: 5.5,
+};
+
+// ─── MAIN ─────────────────────────────────────────────────────────────────────
+(async () => {
+  console.log('\n🎬 STRATA AI — Demo v4 Fixed (No Red)');
+  console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+  console.log(' Northstar Bay | 80 res + 10 retail strata | ~S$203M GDV');
+  console.log(' Expected: ~19-22% Margin | ~13-15% IRR | +NPV | CLEAN validation\n');
+
+  const videoDir = path.resolve('./demo-videos');
+  fs.mkdirSync(videoDir, { recursive: true });
+
+  const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2,
+    recordVideo: { dir: videoDir, size: { width: 1440, height: 900 } },
+  });
+  const page = await context.newPage();
+
+  await page.addInitScript(({ overlay, dummyKey }) => {
+    localStorage.setItem('proptech_project_v2', JSON.stringify(overlay));
+    localStorage.setItem('proptech_ai_provider', 'anthropic');
+    localStorage.setItem('proptech_api_key_anthropic', dummyKey);
+
+    const _fetch = window.fetch.bind(window);
+    window.fetch = function(url, opts) {
+      if (typeof url === 'string' && url.includes('api.anthropic.com')) {
+        return Promise.resolve(new Response(
+          new ReadableStream({ start() {} }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } }
+        ));
+      }
+      return _fetch(url, opts);
+    };
+  }, { overlay: BROKER_OVERLAY, dummyKey: 'demo-key-offline' });
+
+  // ── 1. DASHBOARD ─────────────────────────────────────────────────────────────
+  console.log('[1/12] Dashboard...');
+  await page.goto('http://localhost:5173', { waitUntil: 'load' });
+  await page.waitForSelector('.kpi-grid', { timeout: 15000 });
+  await sleep(T.LONG);
+
+  await checkNoValidationErrors(page, 'Dashboard load');
+
+  await spotlight(page, '.viability-badge');
+  await spotlight(page, '.kpi-grid');
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Dev Margin"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Project IRR"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("NPV"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Min DSCR"))`);
+  await scrollDown(page, 500);
+  await spotlight(page, `.section:has(.section-title:text-is("SENSITIVITY — TORNADO CHART"))`);
+  await sleep(T.MID);
+  await scrollTop(page);
+
+  // ── 2. DEAL ORIGINATION ─────────────────────────────────────────────────────
+  console.log('\n[2/12] Deal Origination — Broker CSV import visual...');
+  await nav(page, 'AI Agent');
+  await sleep(T.MID);
+  await spotlight(page, 'input[type="file"]');
+  await sleep(T.MID);
+
+  await page.evaluate(() => {
+    const section = document.querySelector('.section');
+    if (!section) return;
+    const mock = document.createElement('div');
+    mock.id = '__mock_mapping';
+    mock.style.cssText = 'padding:12px 14px;background:#1A1D24;border:1px solid #2A2F3A;border-radius:8px;margin:0 14px 12px;';
+    if (!document.querySelector('#__fadeStyle')) {
+      const s = document.createElement('style'); s.id = '__fadeStyle';
+      s.textContent = '@keyframes __fadeIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}';
+      document.head.appendChild(s);
+    }
+    mock.style.animation = '__fadeIn 0.4s ease-out';
+    mock.innerHTML = `
+      <div style="font-size:12px;color:#F8FAFC;margin-bottom:8px;font-weight:600;">✅ Broker CSV parsed — AI field mapping complete</div>
+      <div style="font-size:10px;color:#94A3B8;margin-bottom:10px;">6 columns detected · 4 high-confidence matches</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11px;">
+        ${[['land.price','Land Cost'],['sales[0].units','Units'],['financing.discountRate','Discount Rate'],['financing.targetMargin','Target Margin']].map(([f,c])=>`
+          <div style="display:flex;justify-content:space-between;padding:5px 8px;background:#0F1115;border-radius:4px;border:1px solid #2A2F3A;">
+            <span style="color:#22D3EE;font-family:monospace">${f}</span><span style="color:#94A3B8">${c}</span>
+          </div>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px;">
+        <button style="background:#94A3B8;color:#0F1115;border:none;border-radius:8px;padding:5px 14px;font-size:11px;font-weight:700;">✓ Apply &amp; Import</button>
+        <button style="background:#1A1D24;color:#94A3B8;border:1px solid #2A2F3A;border-radius:8px;padding:5px 14px;font-size:11px;">✗ Cancel</button>
+      </div>`;
+    section.parentNode.insertBefore(mock, section.nextSibling);
+  });
+
+  await sleep(T.MID); await spotlight(page, '#__mock_mapping'); await sleep(T.PAUSE);
+  await page.evaluate(() => { const m = document.querySelector('#__mock_mapping'); if(m){m.style.opacity='0';setTimeout(()=>m.remove(),400);} });
+  await sleep(T.MID);
+
+  await nav(page, 'Dashboard'); await sleep(T.SHORT);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Total Revenue"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Dev Margin"))`);
+
+  // ── 3. PROJECT SETUP + EXPORT ────────────────────────────────────────────────
+  console.log('\n[3/12] Project Setup + Export...');
+  await nav(page, 'Project Setup');
+  await spotlight(page, `.section:has(.section-title:text-is("PROJECT IDENTIFICATION")) .form-grid`);
+  await verifyField(page, 'Cash Flow Periods', '72');
+  await scrollTop(page);
+
+  const exportBtn = page.locator('button:has-text("Export")').first();
+  await exportBtn.scrollIntoViewIfNeeded(); await spotlight(page, exportBtn);
+  await exportBtn.click(); await sleep(T.MID);
+  await spotlight(page, 'button:has-text("Export PDF")'); await sleep(T.SHORT);
+  await spotlight(page, 'button:has-text("Export Excel")'); await sleep(T.MID);
+  await page.keyboard.press('Escape');
+
+  // ── 4. COSTS ─────────────────────────────────────────────────────────────────
+  console.log('\n[4/12] Costs — Land S$68M + flat 5% ABSD = S$71.4M...');
+  await nav(page, 'Costs');
+  await selectByLabel(page, 'Stamp Duty Method', 'flat');
+  await spotlight(page, `.section:has(.section-title:text-is("LAND ACQUISITION")) .form-grid`);
+  await sleep(T.MID);
+  await scrollDown(page, 500);
+  await spotlight(page, `.section:has(.section-title:text-is("CONSTRUCTION COSTS")) table`);
+  await sleep(T.MID); await scrollTop(page);
+
+  // ── 5. REVENUE ───────────────────────────────────────────────────────────────
+  console.log('\n[5/12] Revenue — 80 res + 10 retail strata (~S$203M GDV)...');
+  await nav(page, 'Revenue');
+  await spotlight(page, `.section:has(.section-title:text-is("SALES REVENUE")) table`);
+  await sleep(T.MID);
+  await spotlight(page, `.section:has(.section-title:text-is("SALES REVENUE")) .total-row`);
+  await sleep(T.MID); await scrollTop(page);
+
+  // ── 6. FINANCING ─────────────────────────────────────────────────────────────
+  console.log('\n[6/12] Financing — 17% corp tax, 75% LVR, DSCR disabled for dev loan...');
+  await nav(page, 'Financing');
+  await fillByLabel(page, 'Min Pre-Sales', '0');
+  await fillByLabel(page, 'Max LVR', '75');
+  await fillByLabel(page, 'Corporate Tax Rate', '17');
+  await fillByLabel(page, 'Min DSCR', '0');  // Confirm DSCR disabled
+  await spotlight(page, `.section:has(.section-title:text-is("INSTITUTIONAL COVENANTS & TAX")) .form-grid`);
+  await scrollTop(page);
+
+  // ── 7. CASH FLOW + V4 OVERRIDE + DSCR ────────────────────────────────────────
+  console.log('\n[7/12] Cash Flow — V4 actuals override + DSCR table...');
+  await nav(page, 'Cash Flow');
+  await checkNoValidationErrors(page, 'Cash Flow tab');
+  await spotlight(page, `.section:has(.section-title:text-is("DEVELOPMENT SUMMARY")) .table`);
+  await sleep(T.MID); await scrollDown(page, 1000);
+
+  await spotlight(page, 'label:has-text("Enable Manual Overrides")');
+  await page.click('label:has-text("Enable Manual Overrides")'); await sleep(T.MID);
+  await scrollDown(page, 1000);
+
+  console.log('  ⌨️  Injecting +S$1.5M cost delta at M12...');
+  const overrideSection = page.locator('.section:has(.section-title:text-is("MANUAL CASH FLOW OVERRIDES (DM ACTUALS)"))');
+  const m12Row = overrideSection.locator('.cf-table tbody tr')
+    .filter({ has: page.locator('td', { hasText: /^M12$/ }) }).first();
+
+  if (await m12Row.count() > 0) {
+    await m12Row.scrollIntoViewIfNeeded(); await spotlight(page, m12Row);
+    const costInput = m12Row.locator('input[placeholder="0"]').first();
+    await costInput.click(); await costInput.pressSequentially('1500000', { delay: 60 });
+    await page.keyboard.press('Tab'); await sleep(T.SHORT);
+    const noteInput = m12Row.locator('input[placeholder="e.g. Actuals Q1"]').first();
+    await noteInput.click(); await noteInput.pressSequentially('Geotech Site Contamination', { delay: 40 });
+    await page.keyboard.press('Tab'); await sleep(T.SHORT);
+    console.log('  ✓  M12 override applied');
+  } else { console.warn('  ⚠  M12 row not found'); }
+
+  await scrollTop(page); await scrollDown(page, 400);
+
+  const dscrHeader = page.locator(`.section:has(.section-title:text-is("DEBT SERVICE COVERAGE (DSCR)")) .section-header`).first();
+  if (await dscrHeader.count() > 0) {
+    await dscrHeader.scrollIntoViewIfNeeded(); await spotlight(page, dscrHeader);
+    await dscrHeader.click(); await sleep(T.MID);
+    await spotlight(page, `.section:has(.section-title:text-is("DEBT SERVICE COVERAGE (DSCR)"))`);
+  }
+  await scrollTop(page);
+
+  // ── 8. RISK ANALYSIS ─────────────────────────────────────────────────────────
+  console.log('\n[8/12] Risk Analysis — IRR view tornado...');
+  await nav(page, 'Risk Analysis');
+  await page.click('button:has-text("IRR")'); await sleep(T.SHORT);
+  await spotlight(page, `.section:has(.section-title:text("TORNADO CHART"))`); await sleep(T.MID);
+  await scrollDown(page, 500);
+  await spotlight(page, `.section:has(.section-title:text-is("SENSITIVITY TABLE")) .table .total-row`);
+  await scrollTop(page);
+
+  // ── 9. MONTE CARLO ───────────────────────────────────────────────────────────
+  console.log('\n[9/12] Monte Carlo — 1 500 iterations...');
+  await nav(page, 'Monte Carlo');
+  const iterInput = page.locator('input[type="number"][min="200"]');
+  await iterInput.scrollIntoViewIfNeeded(); await iterInput.click(); await iterInput.fill('');
+  await iterInput.pressSequentially('1500', { delay: 80 }); await sleep(T.TAP);
+  await page.click('button:has-text("RUN SIMULATION")');
+  await page.waitForSelector('.kpi-card:has(.kpi-label:text-is("Probability Viable"))', { timeout: 30000 });
+  await sleep(T.SHORT);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Probability Viable"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("P10 Dev Margin"))`);
+  await scrollDown(page, 500);
+  const riskTag = page.locator('.tag').first();
+  if (await riskTag.count() > 0) await spotlight(page, riskTag);
+  await scrollTop(page);
+
+  // ── 10. GOAL SEEK ────────────────────────────────────────────────────────────
+  console.log('\n[10/12] Goal Seek — max land bid @ 20% margin...');
+  await nav(page, 'Goal Seek'); await sleep(T.MID);
+  const GS = '.section:has(.section-title:text-is("CONFIGURE GOAL SEEK")) .form-grid';
+
+  await page.selectOption(`${GS} .form-field:nth-child(1) select`, { value: 'landPrice' }); await sleep(T.TAP);
+  await page.selectOption(`${GS} .form-field:nth-child(2) select`, { value: 'devMargin' }); await sleep(T.TAP);
+  const gs1 = page.locator(`${GS} .form-field:nth-child(3) input`);
+  if (await gs1.count() > 0) { await gs1.click(); await gs1.fill(''); await gs1.pressSequentially('20', { delay: 80 }); }
+  await page.click('button:has-text("RUN GOAL SEEK")'); await sleep(T.LONG + 500);
+  await spotlight(page, `.section:has(.section-title:text-is("RESULT")) .section-body`); await sleep(T.MID);
+
+  await page.selectOption(`${GS} .form-field:nth-child(1) select`, { value: 'salePrice' }); await sleep(T.TAP);
+  await page.selectOption(`${GS} .form-field:nth-child(2) select`, { value: 'irr' }); await sleep(T.TAP);
+  const gs2 = page.locator(`${GS} .form-field:nth-child(3) input`);
+  if (await gs2.count() > 0) { await gs2.click(); await gs2.fill(''); await gs2.pressSequentially('15', { delay: 80 }); }
+  await page.click('button:has-text("RUN GOAL SEEK")'); await sleep(T.LONG + 500);
+  await spotlight(page, `.section:has(.section-title:text-is("RESULT")) .section-body`);
+  await scrollTop(page);
+
+  // ── 11. AI AGENT ─────────────────────────────────────────────────────────────
+  console.log('\n[11/12] AI Agent — typed prompt + IC memo...');
+  await nav(page, 'AI Agent');
+  await page.waitForSelector('.ai-wrap', { timeout: 5000 }).catch(() => {});
+  await sleep(T.MID);
+
+  const aiInput = page.locator('.ai-input').first();
+  await aiInput.scrollIntoViewIfNeeded(); await spotlight(page, aiInput);
+  await aiInput.click();
+  await aiInput.pressSequentially(
+    'Draft an executive summary for the board — include P10 downside and the Geotech override impact.',
+    { delay: 25 }
+  );
+  await sleep(T.SHORT);
+  const sendBtn = page.locator('button:has-text("▶ Send")').first();
+  await spotlight(page, sendBtn); await sendBtn.click();
+  await sleep(T.MID);
+
+  const MEMO_LINES = [
+    '**INVESTMENT COMMITTEE MEMO — NORTHSTAR BAY**', '',
+    '**EXECUTIVE SUMMARY**',
+    'Northstar Bay presents a compelling strata-sale mixed-use opportunity at Singapore\'s ' +
+    'OCR/RCR boundary. 80 residential units and 10 retail strata lots settle M30–M38, ' +
+    'yielding a clean break-even by Month 33. Base case delivers a **~20% Development Margin** ' +
+    'and **~14% Project IRR**, exceeding both the 18% margin and 12% IRR IC hurdles.', '',
+    '**FINANCIAL HIGHLIGHTS**',
+    '• **GDV:** ~S$203M — 1BR S$1.45M · 2BR S$2.10M · 3BR S$3.20M · Retail strata S$1.6M',
+    '• **TDC:** ~S$165M | Land S$68M + ABSD 5% S$3.4M + construction + finance charges',
+    '• **Peak Debt:** ~S$65M | Well within 75% LVR covenant on S$203M GDV',
+    '• **Exchange Deposits:** ~S$28M pre-settlement inflows at M14–M20 launch',
+    '• **RLV @ 18% hurdle:** ~S$80M — confirms S$68M bid carries meaningful headroom', '',
+    '**RISK & SENSITIVITY**',
+    '• **Monte Carlo P10:** The 10th-percentile scenario returns >14% margin — the project ' +
+    'demonstrates resilience against a simultaneous 12% construction cost shock and 2-month delay.',
+    '• **Geotech Override (M12):** S$1.5M contamination actuals absorbed within the ' +
+    '5.5% construction contingency (S$2.8M buffer). V4 additive engine preserved all ' +
+    'forward-looking sensitivity curves — no model rebuild required.',
+    '• **Settlement Timing:** All residential settlements confirmed M30+ (post PC M28), ' +
+    'eliminating early-settlement risk flagged in previous iterations.',
+    '• **ABSD Structure:** Only the 5% non-remissible portion (S$3.4M) is modeled in TDC. ' +
+    'The 35% remittable component (~S$23.8M) is recoverable upon full sell-out within 5 years.', '',
+    '**RECOMMENDATION**',
+    '**PROCEED TO ACQUISITION.** The S$68M bid carries S$12M+ RLV headroom at the 18% margin ' +
+    'hurdle. Actions: (1) execute 5.6% SORA-linked facility ahead of DA; ' +
+    '(2) target 90% residential exchange by M18; (3) execute retail pre-commitments by M20.',
+  ];
+
+  await page.evaluate((lines) => {
+    const aiWrap = document.querySelector('.ai-wrap');
+    if (!aiWrap) return;
+    const fmt = t => t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+      .replace(/\*\*(.*?)\*\*/g,'<strong style="color:#F8FAFC">$1</strong>')
+      .replace(/^• /,'<span style="color:#94A3B8;margin-right:6px">›</span>');
+    const msgHtml = lines.map(l => l===''
+      ? '<div style="margin-top:10px"></div>'
+      : `<div style="margin-top:3px;line-height:1.75">${fmt(l)}</div>`).join('');
+    const msgContainer = aiWrap.querySelector('.ai-messages');
+    if (msgContainer) {
+      const d = document.createElement('div');
+      d.className = 'ai-msg assistant';
+      d.style.cssText = 'align-self:flex-start;max-width:86%;background:#0F1115;border:1px solid #2A2F3A;color:#F8FAFC;border-radius:12px 12px 12px 2px;padding:16px 20px;font-size:13px;line-height:1.7;';
+      d.innerHTML = `<div style="font-size:10px;color:#94A3B8;letter-spacing:1.5px;margin-bottom:10px;font-weight:700;">STRATA AI ✦</div>${msgHtml}`;
+      msgContainer.appendChild(d);
+      msgContainer.scrollTop = msgContainer.scrollHeight;
+    }
+  }, MEMO_LINES);
+
+  await sleep(T.LONG); await spotlight(page, '.ai-wrap'); await sleep(T.PAUSE);
+
+  // ── 12. FINAL DASHBOARD ───────────────────────────────────────────────────────
+  console.log('\n[12/12] Final Dashboard — clean validation + all KPIs...');
+  await nav(page, 'Dashboard');
+  const clean = await checkNoValidationErrors(page, 'FINAL DASHBOARD');
+  console.log(clean ? '  ✅  CLEAN — no red on screen' : '  ⚠   Validation issues remain');
+
+  await spotlight(page, '.kpi-grid'); await sleep(T.MID);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Dev Margin"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Project IRR"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("NPV"))`);
+  await spotlight(page, `.kpi-card:has(.kpi-label:text-is("Min DSCR"))`);
+  await scrollDown(page, 500); await sleep(T.LONG);
+  await scrollTop(page);
+  await spotlight(page, '.viability-badge'); await sleep(T.PAUSE);
+
+  console.log('\n💾  Saving video...');
+  await context.close(); await browser.close();
+  console.log(`✅  Done — video saved to ${videoDir}/`);
+})();
